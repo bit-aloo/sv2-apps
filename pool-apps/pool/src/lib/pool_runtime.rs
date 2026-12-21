@@ -15,13 +15,13 @@ use async_channel::{Receiver, Sender, unbounded};
 
 use stratum_apps::{
     app_state::ReasonCode,
-    bitcoin_core_tdp::{BitcoinCoreConnection, BitcoinCoreSv2TDPConfig, connect_to_bitcoin_core},
+    bitcoin_core_tdp::{BitcoinCoreSv2TDPConfig, connect_to_bitcoin_core},
     mining_run::{MiningRun, MiningRunEnd},
     stratum_core::{
         bitcoin::{TxOut, consensus::Encodable},
         parsers_sv2::Tlv,
     },
-    task_manager::TaskManager,
+    task_manager::{ChildTaskManager, TaskManager},
     tp_type::TemplateProviderType,
     utils::types::{DownstreamId, GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS},
 };
@@ -100,11 +100,10 @@ impl<State> From<(PoolErrorKind, PoolRuntime<State>)> for BootstrapError {
 pub(super) struct PoolRuntime<State> {
     pool: PoolSv2,
     // Runs what lasts as long as the Pool does: the monitoring server.
-    task_manager: Arc<TaskManager>,
+    task_manager: TaskManager,
     mining_run: MiningRun,
     state: State,
     jd: Option<JobDeclarator>,
-    bitcoin_core_sv2: Option<BitcoinCoreConnection>,
     encoded_outputs: Vec<u8>,
     coinbase_outputs: Vec<TxOut>,
 }
@@ -117,19 +116,18 @@ impl<State> PoolRuntime<State> {
             mining_run: self.mining_run,
             state: Failed,
             jd: self.jd,
-            bitcoin_core_sv2: self.bitcoin_core_sv2,
             encoded_outputs: self.encoded_outputs,
             coinbase_outputs: self.coinbase_outputs,
         }
     }
 
     // Stops what the current mining run started and waits until none of it is left: the embedded
-    // Job Declaration Server, the connection to Bitcoin Core, and the tasks of the run, which
-    // are aborted if they outlive the graceful timeout. The clients of the run are disconnected
-    // by then, and its listening addresses are free. Tells whether the tasks all finished on
-    // their own.
+    // Job Declaration Server and the tasks of the run, the one that waits for the connection to
+    // Bitcoin Core included, which are aborted if they outlive the graceful timeout. The clients
+    // of the run are disconnected by then, and its listening addresses are free. Tells whether
+    // the tasks all finished on their own.
     async fn stop_mining(&mut self) -> bool {
-        self.mining_run.stop();
+        self.mining_run.cancel();
         #[cfg(feature = "monitoring")]
         let _ = self.pool.monitoring_source.set(None);
 
@@ -141,11 +139,7 @@ impl<State> PoolRuntime<State> {
             }
         }
 
-        if let Some(bitcoin_core_sv2) = self.bitcoin_core_sv2.take() {
-            bitcoin_core_sv2.close().await;
-        }
-
-        self.mining_run.finish().await
+        self.mining_run.finish(&self.task_manager).await
     }
 
     /// Ends the current mining run and returns the runtime of the next one, which nothing is
@@ -153,7 +147,10 @@ impl<State> PoolRuntime<State> {
     /// current run began, unless the Pool is shut down first.
     pub(super) async fn end_mining_run(mut self) -> PoolRuntime<Init> {
         self.stop_mining().await;
-        let mining_run = self.mining_run.next(self.pool.mining_restart_floor).await;
+        let mining_run = self
+            .mining_run
+            .next(&self.task_manager, self.pool.mining_restart_floor)
+            .await;
 
         PoolRuntime {
             pool: self.pool,
@@ -161,7 +158,6 @@ impl<State> PoolRuntime<State> {
             mining_run,
             state: Init,
             jd: None,
-            bitcoin_core_sv2: None,
             coinbase_outputs: self.coinbase_outputs,
             encoded_outputs: self.encoded_outputs,
         }
@@ -180,8 +176,7 @@ impl<State> PoolRuntime<State> {
             GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS
         );
         let mining_joined = self.stop_mining().await;
-        let timeout = std::time::Duration::from_secs(GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS);
-        if self.task_manager.join_or_abort(timeout).await && mining_joined {
+        if self.task_manager.finish().await && mining_joined {
             info!("All tasks joined cleanly");
         } else {
             warn!("Forced shutdown complete");
@@ -206,13 +201,13 @@ impl PoolRuntime<Init> {
             .consensus_encode(&mut encoded_outputs)
             .map_err(|err| PoolErrorKind::Io(err.into()))?;
 
+        let task_manager = TaskManager::new(pool.cancellation_token.clone());
         Ok(PoolRuntime {
-            mining_run: MiningRun::new(&pool.cancellation_token),
+            mining_run: MiningRun::new(&task_manager),
+            task_manager,
             pool,
-            task_manager: Arc::new(TaskManager::new()),
             state: Init,
             jd: None,
-            bitcoin_core_sv2: None,
             coinbase_outputs,
             encoded_outputs,
         })
@@ -259,7 +254,7 @@ impl PoolRuntime<Init> {
         .map_err(|err| {
             PoolErrorKind::Configuration(format!("Failed to initialize monitoring server: {err}"))
         })?
-        .with_app_state(self.mining_run.state())
+        .with_app_state(self.mining_run.state().clone())
         .bind()
         .await
         .map_err(|err| {
@@ -268,7 +263,7 @@ impl PoolRuntime<Init> {
             ))
         })?;
 
-        monitoring_server.spawn(&self.task_manager, self.pool.cancellation_token.clone());
+        monitoring_server.spawn(&self.task_manager);
 
         Ok(())
     }
@@ -295,7 +290,6 @@ impl PoolRuntime<Init> {
             task_manager: self.task_manager,
             mining_run: self.mining_run,
             jd: self.jd,
-            bitcoin_core_sv2: self.bitcoin_core_sv2,
             coinbase_outputs: self.coinbase_outputs,
             encoded_outputs: self.encoded_outputs,
             state: IoReady { io },
@@ -332,8 +326,8 @@ impl PoolRuntime<IoReady> {
         };
 
         // JDS cancels the token it is given when it loses its connection to Bitcoin Core.
-        let cancellation_token = self.mining_run.stop_token().child_token();
-        let task_manager = self.mining_run.task_manager();
+        let task_manager = ChildTaskManager::clone(&self.mining_run);
+        let cancellation_token = task_manager.child_token();
 
         if let Some(jds_config) = jds_config {
             info!("JDS config present — initializing embedded Job Declaration Server");
@@ -388,11 +382,7 @@ impl PoolRuntime<IoReady> {
             // down.
             self.jd = Some(jd.clone());
 
-            match jd
-                .clone()
-                .start(self.mining_run.stop_handle(), task_manager.clone())
-                .await
-            {
+            match jd.clone().start(self.mining_run.clone()).await {
                 Ok(_) => (),
                 Err(err) => return Err((PoolErrorKind::Jds(err.kind), self)),
             };
@@ -423,15 +413,13 @@ impl PoolRuntime<IoReady> {
                 }
             };
 
-            task_manager.spawn({
-                let stop_handle = self.mining_run.stop_handle();
-                async move {
-                    cancellation_token.cancelled().await;
-                    stop_handle.fail(
-                        ReasonCode::TemplateProviderUnreachable,
-                        "JDS lost its connection to Bitcoin Core",
-                    );
-                }
+            let mining_run = self.mining_run.clone();
+            task_manager.spawn(async move {
+                cancellation_token.cancelled().await;
+                mining_run.fail(
+                    ReasonCode::TemplateProviderUnreachable,
+                    "JDS lost its connection to Bitcoin Core",
+                );
             });
         } else {
             info!("No [jds] config — Job Declaration not available");
@@ -444,7 +432,6 @@ impl PoolRuntime<IoReady> {
             task_manager: self.task_manager,
             mining_run: self.mining_run,
             jd: self.jd,
-            bitcoin_core_sv2: None,
             coinbase_outputs: self.coinbase_outputs,
             encoded_outputs: self.encoded_outputs,
             state: new_state,
@@ -456,9 +443,7 @@ impl PoolRuntime<JdsReady> {
     async fn bootstrap_template_provider(
         self,
     ) -> Result<PoolRuntime<TemplateProviderReady>, (PoolErrorKind, PoolRuntime<JdsReady>)> {
-        let stop_handle = self.mining_run.stop_handle();
-        let task_manager = self.mining_run.task_manager();
-        let mut bitcoin_core_sv2: Option<BitcoinCoreConnection> = None;
+        let mining_run = self.mining_run.clone();
 
         match self.pool.config.template_provider_type().clone() {
             TemplateProviderType::Sv2Tp {
@@ -466,7 +451,7 @@ impl PoolRuntime<JdsReady> {
                 public_key,
             } => {
                 let report_unreachable = |kind: &PoolErrorKind| {
-                    stop_handle.fail(
+                    mining_run.fail(
                         ReasonCode::TemplateProviderUnreachable,
                         format_args!("Cannot use the Template Provider at {address}: {kind}"),
                     );
@@ -476,8 +461,7 @@ impl PoolRuntime<JdsReady> {
                     public_key,
                     self.state.io.channel_manager_to_tp_receiver.clone(),
                     self.state.io.tp_to_channel_manager_sender.clone(),
-                    self.mining_run.stop_token(),
-                    task_manager.clone(),
+                    &mining_run,
                 )
                 .await
                 {
@@ -488,10 +472,7 @@ impl PoolRuntime<JdsReady> {
                     }
                 };
 
-                match sv2_tp
-                    .start(address.clone(), stop_handle.clone(), task_manager.clone())
-                    .await
-                {
+                match sv2_tp.start(address.clone(), mining_run.clone()).await {
                     Ok(_) => (),
                     Err(err) => {
                         report_unreachable(&err.kind);
@@ -499,9 +480,9 @@ impl PoolRuntime<JdsReady> {
                     }
                 };
 
-                // Sv2Tp manages its own lifecycle via spawned tasks that run on the `task_manager`.
-                // It handles its own shutdown internally when the `cancellation_token` is
-                // triggered, so we don't explicitly store and shut it down.
+                // Sv2Tp manages its own lifecycle via spawned tasks that run on `mining_run`.
+                // It handles its own shutdown internally when that is cancelled, so we don't
+                // explicitly store and shut it down.
                 info!("Sv2 Template Provider setup done");
             }
             TemplateProviderType::BitcoinCoreIpc {
@@ -554,13 +535,9 @@ impl PoolRuntime<JdsReady> {
 
                 // Mining starts once the connection is made, so that no downstream is accepted
                 // while Bitcoin Core cannot be reached.
-                bitcoin_core_sv2 =
-                    match connect_to_bitcoin_core(bitcoin_core_config, stop_handle, task_manager)
-                        .await
-                    {
-                        Some(bitcoin_core_sv2) => Some(bitcoin_core_sv2),
-                        None => return Err((PoolErrorKind::CouldNotInitiateSystem, self)),
-                    };
+                if !connect_to_bitcoin_core(bitcoin_core_config, mining_run).await {
+                    return Err((PoolErrorKind::CouldNotInitiateSystem, self));
+                }
             }
         }
 
@@ -575,7 +552,6 @@ impl PoolRuntime<JdsReady> {
             task_manager: self.task_manager,
             mining_run: self.mining_run,
             jd: self.jd,
-            bitcoin_core_sv2,
             coinbase_outputs: self.coinbase_outputs,
             encoded_outputs: self.encoded_outputs,
             state: new_state,
@@ -614,7 +590,6 @@ impl PoolRuntime<TemplateProviderReady> {
             task_manager: self.task_manager,
             mining_run: self.mining_run,
             jd: self.jd,
-            bitcoin_core_sv2: self.bitcoin_core_sv2,
             coinbase_outputs: self.coinbase_outputs,
             encoded_outputs: self.encoded_outputs,
             state: new_state,
@@ -629,18 +604,13 @@ impl PoolRuntime<ChannelManagerReady> {
     async fn start_services(
         self,
     ) -> Result<PoolRuntime<Running>, (PoolErrorKind, PoolRuntime<ChannelManagerReady>)> {
-        let stop_handle = self.mining_run.stop_handle();
-        let task_manager = self.mining_run.task_manager();
+        let mining_run = self.mining_run.clone();
 
         match self
             .state
             .channel_manager
             .clone()
-            .start(
-                stop_handle.clone(),
-                task_manager.clone(),
-                self.coinbase_outputs.clone(),
-            )
+            .start(mining_run.clone(), self.coinbase_outputs.clone())
             .await
         {
             Ok(_) => (),
@@ -657,8 +627,7 @@ impl PoolRuntime<ChannelManagerReady> {
             .start_downstream_server(
                 self.pool.config.responder_credentials().clone(),
                 listen_address,
-                task_manager,
-                stop_handle,
+                mining_run,
                 self.state.io.downstream_to_channel_manager_sender.clone(),
             )
             .await
@@ -691,7 +660,6 @@ impl PoolRuntime<ChannelManagerReady> {
             task_manager: self.task_manager,
             mining_run: self.mining_run,
             jd: self.jd,
-            bitcoin_core_sv2: self.bitcoin_core_sv2,
             coinbase_outputs: self.coinbase_outputs,
             encoded_outputs: self.encoded_outputs,
             state: Running,

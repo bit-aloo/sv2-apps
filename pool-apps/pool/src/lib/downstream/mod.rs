@@ -6,10 +6,11 @@ use stratum_apps::stratum_core::parsers_sv2::{AnyMessageOwned, MiningOwned};
 
 use async_channel::{Receiver, RecvError, Sender, unbounded};
 use stratum_apps::{
-    app_state::{ReasonCode, StopHandle},
+    app_state::ReasonCode,
     bitcoin_core_sv2::CancellationToken,
     channel_utils::ReceiverCleanup,
     config_helpers::CoinbaseRewardScript,
+    mining_run::MiningRun,
     network_helpers::noise_stream::NoiseTcpStream,
     stratum_core::{
         channels_sv2::server::{
@@ -22,7 +23,6 @@ use stratum_apps::{
         parsers_sv2::{Tlv, parse_message_frame_with_tlvs},
     },
     sync::{SharedLock, SharedMap},
-    task_manager::TaskManager,
     utils::{
         protocol_message_type::{MessageType, protocol_message_type},
         types::{ChannelId, DownstreamId, InboundFrame, OutboundFrame},
@@ -109,9 +109,9 @@ impl Downstream {
         &self,
         context: &str,
         e: &PoolError<error::Downstream>,
-        stop_handle: &StopHandle,
+        mining_run: &MiningRun,
     ) -> LoopControl {
-        if stop_handle.is_cancelled() {
+        if mining_run.is_cancelled() {
             debug!(
                 error_kind = ?e.kind,
                 "{context} returned an error after it was told to stop"
@@ -142,7 +142,7 @@ impl Downstream {
                     error_kind = ?e.kind,
                     "{context} requested to stop mining"
                 );
-                stop_handle.fail(ReasonCode::InternalError, &e.kind);
+                mining_run.fail(ReasonCode::InternalError, &e.kind);
                 LoopControl::Break
             }
         }
@@ -157,8 +157,7 @@ impl Downstream {
         channel_manager_sender: Sender<(DownstreamId, MiningOwned, Option<Vec<Tlv>>)>,
         channel_manager_receiver: Receiver<(MiningOwned, Option<Vec<Tlv>>)>,
         noise_stream: NoiseTcpStream,
-        cancellation_token: CancellationToken,
-        task_manager: Arc<TaskManager>,
+        mining_run: &MiningRun,
         supported_extensions: Vec<u16>,
         required_extensions: Vec<u16>,
     ) -> Self {
@@ -168,9 +167,9 @@ impl Downstream {
 
         // Create a per-connection child token so we can cancel this
         // connection's I/O tasks independently of the global shutdown.
-        let downstream_connection_token = cancellation_token.child_token();
+        let downstream_connection_token = mining_run.child_token();
         spawn_io_tasks(
-            task_manager,
+            mining_run,
             noise_stream_reader,
             noise_stream_writer,
             outbound_rx,
@@ -248,8 +247,7 @@ impl Downstream {
     /// - Forwards channel manager messages back to the downstream peer.
     pub async fn start(
         mut self,
-        stop_handle: StopHandle,
-        task_manager: Arc<TaskManager>,
+        mining_run: MiningRun,
         on_disconnect: impl FnOnce(DownstreamId) + Send + 'static,
     ) {
         // Setup initial connection
@@ -263,14 +261,14 @@ impl Downstream {
             _ = self.handle_error_action(
                 "Downstream::setup_connection_with_downstream",
                 &e,
-                &stop_handle,
+                &mining_run,
             );
             on_disconnect(self.downstream_id);
             self.downstream_io.close();
             return;
         }
 
-        task_manager.spawn(async move {
+        mining_run.clone().spawn(async move {
             loop {
                 let mut self_clone_1 = self.clone();
                 let downstream_id = self_clone_1.downstream_id;
@@ -280,7 +278,7 @@ impl Downstream {
                 // returns.
                 tokio::select! {
                     biased;
-                    _ = stop_handle.cancelled() => {
+                    _ = mining_run.cancelled() => {
                         debug!("Downstream {downstream_id}: received stop signal");
                         break;
                     }
@@ -290,7 +288,7 @@ impl Downstream {
                             if let LoopControl::Break = self.handle_error_action(
                                 "Downstream::handle_message_from_downstream",
                                 &e,
-                                &stop_handle,
+                                &mining_run,
                             ) {
                                 break;
                             }
@@ -302,7 +300,7 @@ impl Downstream {
                             if let LoopControl::Break = self.handle_error_action(
                                 "Downstream::handle_message_from_channel_manager",
                                 &e,
-                                &stop_handle,
+                                &mining_run,
                             ) {
                                 break;
                             }
@@ -456,9 +454,12 @@ impl Downstream {
 mod tests {
     use super::*;
     use std::time::Duration;
-    use stratum_apps::stratum_core::{
-        common_messages_sv2::{Protocol, SetupConnectionOwned},
-        mining_sv2::CloseChannelOwned,
+    use stratum_apps::{
+        stratum_core::{
+            common_messages_sv2::{Protocol, SetupConnectionOwned},
+            mining_sv2::CloseChannelOwned,
+        },
+        task_manager::TaskManager,
     };
 
     // A peer sends framed bytes, so a test standing in for one has to frame and serialize the
@@ -523,7 +524,7 @@ mod tests {
             .await
             .unwrap();
         downstream
-            .start(StopHandle::default(), Arc::new(TaskManager::new()), |_| {})
+            .start(MiningRun::new(&TaskManager::default()), |_| {})
             .await;
         downstream_outbox
             .recv()

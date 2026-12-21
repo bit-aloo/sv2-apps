@@ -19,12 +19,11 @@ use std::{
 
 use async_channel::{Receiver, Sender, unbounded};
 use stratum_apps::{
-    app_state::{ReasonCode, StopHandle},
+    app_state::ReasonCode,
     fallback_coordinator::FallbackCoordinator,
     mining_run::MiningRun,
     stratum_core::parsers_sv2::MiningOwned,
     sync::SharedLock,
-    task_manager::TaskManager,
     upstream_selector::{Attempt, UpstreamSelector, attempts},
     utils::types::{GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS, InboundFrame, OutboundFrame},
 };
@@ -56,8 +55,7 @@ struct Io {
 pub(super) struct TranslatorRuntime<State> {
     tproxy_mode: TproxyMode,
     // What the components stop on, and spawn their tasks on.
-    stop_handle: StopHandle,
-    task_manager: Arc<TaskManager>,
+    mining_run: MiningRun,
     fallback_coordinator: FallbackCoordinator,
     translator: Arc<TranslatorSv2>,
     upstreams: UpstreamSelector<UpstreamEntry>,
@@ -101,8 +99,7 @@ impl TranslatorRuntime<Init> {
     ) -> Self {
         TranslatorRuntime {
             tproxy_mode: TproxyMode::from(translator.config.aggregate_channels),
-            stop_handle: mining_run.stop_handle(),
-            task_manager: mining_run.task_manager(),
+            mining_run: mining_run.clone(),
             fallback_coordinator: FallbackCoordinator::new(),
             translator,
             upstreams,
@@ -151,8 +148,7 @@ impl TranslatorRuntime<Init> {
 
         TranslatorRuntime {
             tproxy_mode: self.tproxy_mode,
-            stop_handle: self.stop_handle,
-            task_manager: self.task_manager,
+            mining_run: self.mining_run,
             fallback_coordinator: self.fallback_coordinator,
             translator: self.translator,
             upstreams: self.upstreams,
@@ -194,8 +190,7 @@ impl TranslatorRuntime<IoReady> {
 
         TranslatorRuntime {
             tproxy_mode: self.tproxy_mode,
-            stop_handle: self.stop_handle,
-            task_manager: self.task_manager,
+            mining_run: self.mining_run,
             fallback_coordinator: self.fallback_coordinator,
             translator: self.translator,
             upstreams: self.upstreams,
@@ -222,8 +217,7 @@ impl TranslatorRuntime<ChannelManagerReady> {
 
         TranslatorRuntime {
             tproxy_mode: self.tproxy_mode,
-            stop_handle: self.stop_handle,
-            task_manager: self.task_manager,
+            mining_run: self.mining_run,
             fallback_coordinator: self.fallback_coordinator,
             translator: self.translator,
             upstreams: self.upstreams,
@@ -284,8 +278,7 @@ impl TranslatorRuntime<Sv1ServerReady> {
     fn into_upstream_ready(self) -> TranslatorRuntime<UpstreamReady> {
         TranslatorRuntime {
             tproxy_mode: self.tproxy_mode,
-            stop_handle: self.stop_handle,
-            task_manager: self.task_manager,
+            mining_run: self.mining_run,
             fallback_coordinator: self.fallback_coordinator,
             translator: self.translator,
             upstreams: self.upstreams,
@@ -318,7 +311,7 @@ impl TranslatorRuntime<Sv1ServerReady> {
                     Attempt::Connected(()) => return,
                     Attempt::Failed => {
                         warn!("No upstream is reachable; SV1 miners cannot connect until one is");
-                        let state = self.stop_handle.state();
+                        let state = self.mining_run.state();
                         // An upstream backs off after a run that failed on it as well. While that
                         // is all that keeps it from being used, the error of that run is what is
                         // wrong.
@@ -342,7 +335,7 @@ impl TranslatorRuntime<Sv1ServerReady> {
     async fn unless_stopped<T>(&self, connect: impl Future<Output = T>) -> Option<T> {
         tokio::select! {
             biased;
-            _ = self.stop_handle.cancelled() => {
+            _ = self.mining_run.cancelled() => {
                 info!("Told to stop while connecting to an upstream");
                 None
             }
@@ -406,20 +399,15 @@ impl TranslatorRuntime<Sv1ServerReady> {
             upstream_addr,
             self.state.io.upstream_to_channel_manager_sender.clone(),
             self.state.io.channel_manager_to_upstream_receiver.clone(),
-            (*self.stop_handle).clone(),
+            &self.mining_run,
             attempt,
-            self.task_manager.clone(),
             self.translator.config.required_extensions.clone(),
             self.protocol_reconnect.clone(),
         )
         .await?;
 
         upstream
-            .start(
-                self.stop_handle.clone(),
-                self.fallback_coordinator.clone(),
-                self.task_manager.clone(),
-            )
+            .start(self.mining_run.clone(), self.fallback_coordinator.clone())
             .await?;
         Ok(())
     }
@@ -478,14 +466,10 @@ impl TranslatorRuntime<UpstreamReady> {
         self.state
             .sv1_server
             .clone()
-            .start(
-                self.stop_handle.clone(),
-                self.fallback_coordinator.clone(),
-                self.task_manager.clone(),
-            )
+            .start(self.mining_run.clone(), self.fallback_coordinator.clone())
             .await
             .map_err(|e| {
-                self.stop_handle.fail(
+                self.mining_run.fail(
                     ReasonCode::ListenerFailed,
                     format_args!("Cannot accept miners on {}: {}", self.listen_addr, e.kind),
                 );
@@ -495,9 +479,8 @@ impl TranslatorRuntime<UpstreamReady> {
         info!("Launching ChannelManager tasks...");
         ChannelManager::run_channel_manager_tasks(
             self.state.channel_manager.clone(),
-            self.stop_handle.clone(),
+            self.mining_run.clone(),
             self.fallback_coordinator.clone(),
-            self.task_manager.clone(),
         )
         .await;
 
@@ -507,12 +490,11 @@ impl TranslatorRuntime<UpstreamReady> {
         }
 
         self.start_upstream_probe();
-        self.stop_handle.report_ready();
+        self.mining_run.report_ready();
 
         Ok(TranslatorRuntime {
             tproxy_mode: self.tproxy_mode,
-            stop_handle: self.stop_handle,
-            task_manager: self.task_manager,
+            mining_run: self.mining_run,
             fallback_coordinator: self.fallback_coordinator,
             translator: self.translator,
             upstreams: self.upstreams,
@@ -525,17 +507,14 @@ impl TranslatorRuntime<UpstreamReady> {
     // Probes the upstreams ranked above the active one and switches to the first that answers
     // through this generation's fallback.
     fn start_upstream_probe(&self) {
-        let cancellation_token = (*self.stop_handle).clone();
-        let task_manager = self.task_manager.clone();
+        let mining_run = self.mining_run.clone();
         let required_extensions = self.translator.config.required_extensions.clone();
 
         self.upstreams.start_probe(
-            &self.task_manager,
-            (*self.stop_handle).clone(),
+            &self.mining_run,
             &self.fallback_coordinator,
             move |upstream, fallback_coordinator| {
-                let cancellation_token = cancellation_token.clone();
-                let task_manager = task_manager.clone();
+                let mining_run = mining_run.clone();
                 let required_extensions = required_extensions.clone();
                 async move {
                     // Channels connected to nothing: a probed upstream is never started.
@@ -543,9 +522,8 @@ impl TranslatorRuntime<UpstreamReady> {
                         &upstream,
                         unbounded().0,
                         unbounded().1,
-                        cancellation_token,
+                        &mining_run,
                         fallback_coordinator,
-                        task_manager,
                         required_extensions,
                         SharedLock::new(ProtocolReconnect::default()),
                     )
@@ -572,9 +550,9 @@ impl TranslatorRuntime<UpstreamReady> {
             .monitoring_sv1_server
             .set(Some(self.state.sv1_server.clone()));
 
-        self.task_manager.spawn(self.fallback_coordinator.track({
+        self.mining_run.spawn(self.fallback_coordinator.track({
             let refresh_interval = self.translator.monitoring_refresh_interval();
-            let cancellation_token = (*self.stop_handle).clone();
+            let cancellation_token = self.mining_run.token();
             let fallback_token = self.fallback_coordinator.token();
             let sv1_server = self.state.sv1_server.clone();
             async move {
@@ -603,7 +581,7 @@ impl TranslatorRuntime<Running> {
 
         tokio::select! {
             biased;
-            _ = self.stop_handle.cancelled() => None,
+            _ = self.mining_run.cancelled() => None,
             _ = fallback_token.cancelled() => {
                 // Taken as soon as the teardown starts. A request the upstream recorded after
                 // another component started it, before this point, is followed too: it can only
@@ -629,7 +607,7 @@ impl TranslatorRuntime<Running> {
         self,
     ) -> Result<TranslatorRuntime<Sv1ServerReady>, TproxyErrorKind> {
         info!("Preparing fallback");
-        self.stop_handle.state().starting();
+        self.mining_run.state().starting();
         self.translator.clear_monitoring_sources();
 
         let timeout = Duration::from_secs(GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS);
@@ -648,8 +626,7 @@ impl TranslatorRuntime<Running> {
 
         Ok(TranslatorRuntime {
             tproxy_mode: self.tproxy_mode,
-            stop_handle: self.stop_handle,
-            task_manager: self.task_manager,
+            mining_run: self.mining_run,
             fallback_coordinator: FallbackCoordinator::new(),
             translator: self.translator,
             upstreams: self.upstreams,

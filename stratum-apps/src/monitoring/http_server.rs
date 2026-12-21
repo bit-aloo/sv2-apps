@@ -36,7 +36,6 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::net::TcpListener;
-use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 use utoipa::{IntoParams, OpenApi, ToSchema};
 use utoipa_swagger_ui::SwaggerUi;
@@ -359,14 +358,15 @@ impl BoundMonitoringServer {
         result.map_err(|e| e.into())
     }
 
-    /// Runs the server in a task of `task_manager` until `application`, the application's
-    /// shutdown signal, is cancelled. A server that fails cancels it: the application does not
-    /// go on without the API it was configured to serve.
-    pub fn spawn(self, task_manager: &TaskManager, application: CancellationToken) {
-        task_manager.spawn(async move {
-            if let Err(e) = self.run(application.clone().cancelled_owned()).await {
+    /// Runs the server in a task of `application`, the task manager of what lasts as long as the
+    /// application does, until that is told to stop. A server that fails stops it: the application
+    /// does not go on without the API it was configured to serve.
+    pub fn spawn(self, application: &TaskManager) {
+        let shutdown = application.token().clone();
+        application.spawn(async move {
+            if let Err(e) = self.run(shutdown.clone().cancelled_owned()).await {
                 error!("Monitoring server error: {e:?}");
-                application.cancel();
+                shutdown.cancel();
             }
             info!("Monitoring server task exited");
         });
@@ -961,7 +961,7 @@ async fn handle_prometheus_metrics(State(state): State<ServerState>) -> Response
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{app_state::StopHandle, monitoring::server::ServerInfo};
+    use crate::{mining_run::MiningRun, monitoring::server::ServerInfo};
     use axum::body::Body;
     use http_body_util::BodyExt;
     use std::{collections::HashMap, sync::Mutex};
@@ -1307,8 +1307,8 @@ mod tests {
     // The fields and their types are what a client relies on, so they are checked as they are sent.
     #[tokio::test]
     async fn state_endpoint_reports_the_state_as_it_is_now() {
-        let app_state = Arc::new(AppState::default());
-        let handle = StopHandle::new(CancellationToken::new(), app_state.clone());
+        let handle = MiningRun::new(&TaskManager::default());
+        let app_state = handle.state().clone();
         let server = MonitoringServer::new(
             "127.0.0.1:0".parse().unwrap(),
             None,

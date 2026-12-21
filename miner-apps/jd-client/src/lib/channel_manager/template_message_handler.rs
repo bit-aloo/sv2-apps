@@ -703,12 +703,12 @@ impl ChannelManager {
 mod tests {
     use super::*;
     use async_channel::{Receiver, unbounded};
-    use std::{sync::Arc, time::Duration};
+    use std::time::Duration;
     use stratum_apps::{
-        app_state::StopHandle,
         coinbase_output_constraints::coinbase_output_constraints_message,
         config_helpers::CoinbaseRewardScript,
         fallback_coordinator::FallbackCoordinator,
+        mining_run::MiningRun,
         network_helpers::ResponderCredentials,
         stratum_core::{
             binary_sv2::B0255Owned,
@@ -3543,9 +3543,8 @@ mod tests {
         manager
             .clone()
             .start(
-                StopHandle::default(),
+                MiningRun::new(&TaskManager::default()),
                 FallbackCoordinator::new(),
-                Arc::new(TaskManager::new()),
                 parsed(&jds_coinbase_outputs()),
             )
             .await

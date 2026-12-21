@@ -3,8 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::{
     fmt::Display,
-    ops::Deref,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Mutex, MutexGuard, PoisonError},
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio_util::sync::CancellationToken;
@@ -121,6 +120,24 @@ impl AppState {
         }
     }
 
+    // Cancels `token` because of `error` and reports it as `reason`, in one step. Does nothing
+    // once the token is cancelled: what fails from then on fails because of it.
+    pub(crate) fn fail(&self, token: &CancellationToken, reason: ReasonCode, error: impl Display) {
+        let mut state = self.lock();
+        if !token.is_cancelled() {
+            state.replace(Some(reason), Some(error.to_string()));
+            token.cancel();
+        }
+    }
+
+    // Reports that the application accepts clients, unless `token` is cancelled.
+    pub(crate) fn ready(&self, token: &CancellationToken) {
+        let mut state = self.lock();
+        if !token.is_cancelled() {
+            state.replace(None, None);
+        }
+    }
+
     /// `reason` is no longer there. If it was what kept the application from being ready, the
     /// application is on its way again.
     pub fn recovered_from(&self, reason: ReasonCode) {
@@ -131,81 +148,9 @@ impl AppState {
     }
 }
 
-/// What a component stops on, for one that may itself stop the others it shares it with.
-///
-/// It is a [`CancellationToken`], which it dereferences to, tied to the [`AppState`] of the
-/// application: the error a component cancels the token for is the reason the application reports.
-/// Cancelling the token directly leaves the reason out.
-#[derive(Debug, Clone, Default)]
-pub struct StopHandle {
-    token: CancellationToken,
-    state: Arc<AppState>,
-}
-
-impl StopHandle {
-    /// A handle that cancels `token` and reports to `state`.
-    pub fn new(token: CancellationToken, state: Arc<AppState>) -> Self {
-        Self { token, state }
-    }
-
-    /// The state this reports to.
-    pub fn state(&self) -> &Arc<AppState> {
-        &self.state
-    }
-
-    /// Cancels the token because of `error`, and reports it as `reason`.
-    ///
-    /// Does nothing once the token is cancelled. What fails from then on fails because of it.
-    pub fn fail(&self, reason: ReasonCode, error: impl Display) {
-        let mut state = self.state.lock();
-        if !self.token.is_cancelled() {
-            state.replace(Some(reason), Some(error.to_string()));
-            self.token.cancel();
-        }
-    }
-
-    /// Reports that the application accepts clients, unless the token is cancelled.
-    pub fn report_ready(&self) {
-        let mut state = self.state.lock();
-        if !self.token.is_cancelled() {
-            state.replace(None, None);
-        }
-    }
-}
-
-impl Deref for StopHandle {
-    type Target = CancellationToken;
-
-    fn deref(&self) -> &CancellationToken {
-        &self.token
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_first_error_is_the_reason() {
-        let handle = StopHandle::default();
-        handle.report_ready();
-        assert!(handle.state().current().ready);
-
-        handle.fail(
-            ReasonCode::TemplateProviderUnreachable,
-            "connection refused",
-        );
-        assert!(handle.is_cancelled());
-        // The error is followed by those of the components it takes down, and one of them may
-        // have been about to report that it is ready.
-        handle.fail(ReasonCode::InternalError, "channel closed");
-        handle.report_ready();
-
-        let state = handle.state().current();
-        assert!(!state.ready);
-        assert_eq!(state.reason, Some(ReasonCode::TemplateProviderUnreachable));
-        assert_eq!(state.message.as_deref(), Some("connection refused"));
-    }
 
     #[test]
     fn a_reason_that_goes_on_keeps_the_time_it_began() {

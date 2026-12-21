@@ -7,9 +7,10 @@ use async_channel::{Receiver, RecvError, Sender};
 use std::net::IpAddr;
 use std::{collections::VecDeque, future::Future, sync::Arc, time::Instant};
 use stratum_apps::{
-    app_state::{ReasonCode, StopHandle},
+    app_state::ReasonCode,
     channel_utils::ReceiverCleanup,
     fallback_coordinator::FallbackCoordinator,
+    mining_run::MiningRun,
     stratum_core::{
         bitcoin::{BlockHash, Target},
         channels_sv2::client::MAX_SEEN_SHARES,
@@ -19,7 +20,6 @@ use stratum_apps::{
         },
     },
     sync::SharedLock,
-    task_manager::TaskManager,
     utils::types::{ChannelId, DownstreamId, Hashrate},
 };
 use tokio_util::sync::CancellationToken;
@@ -359,10 +359,10 @@ impl Downstream {
         &self,
         context: &str,
         e: &TproxyError<error::Downstream>,
-        stop_handle: &StopHandle,
+        mining_run: &MiningRun,
         fallback_token: &CancellationToken,
     ) -> LoopControl {
-        if stop_handle.is_cancelled() {
+        if mining_run.is_cancelled() {
             debug!(
                 downstream_id = self.downstream_id,
                 error_kind = ?e.kind,
@@ -404,7 +404,7 @@ impl Downstream {
                     error_kind = ?e.kind,
                     "{context} requested to stop mining"
                 );
-                stop_handle.fail(ReasonCode::InternalError, &e.kind);
+                mining_run.fail(ReasonCode::InternalError, &e.kind);
                 LoopControl::Break
             }
             other => {
@@ -467,9 +467,8 @@ impl Downstream {
     /// and proper error reporting.
     pub(super) fn start<F, Fut>(
         self,
-        stop_handle: StopHandle,
+        mining_run: MiningRun,
         fallback_coordinator: FallbackCoordinator,
-        task_manager: Arc<TaskManager>,
         on_disconnect: F,
     ) where
         F: FnOnce() -> Fut + Send + 'static,
@@ -477,7 +476,7 @@ impl Downstream {
     {
         let downstream_id = self.downstream_id;
         let fallback_token = fallback_coordinator.token();
-        task_manager.spawn(fallback_coordinator.track(async move {
+        mining_run.clone().spawn(fallback_coordinator.track(async move {
             loop {
                 // Each message arm only receives. A handler runs in its arm's body, where a message
                 // on another channel cannot stop it, and shutdown and fallback are looked at again
@@ -486,7 +485,7 @@ impl Downstream {
                 // has to be bounded.
                 tokio::select! {
                     biased;
-                    _ = stop_handle.cancelled() => {
+                    _ = mining_run.cancelled() => {
                         info!("Downstream {downstream_id}: received stop signal");
                         break;
                     }
@@ -501,7 +500,7 @@ impl Downstream {
                             if let LoopControl::Break = self.handle_error_action(
                                 "Downstream::handle_message_from_downstream",
                                 &e,
-                                &stop_handle,
+                                &mining_run,
                                 &fallback_token,
                             ) {
                                 break;
@@ -516,7 +515,7 @@ impl Downstream {
                             if let LoopControl::Break = self.handle_error_action(
                                 "Downstream::handle_message_from_sv1_server",
                                 &e,
-                                &stop_handle,
+                                &mining_run,
                                 &fallback_token,
                             ) {
                                 break;
@@ -718,9 +717,12 @@ mod tests {
     use super::*;
     use async_channel::unbounded;
     use std::time::Duration;
-    use stratum_apps::stratum_core::{
-        bitcoin::hashes::Hash,
-        sv1_api::{ServerToClient, json_rpc::Message},
+    use stratum_apps::{
+        stratum_core::{
+            bitcoin::hashes::Hash,
+            sv1_api::{ServerToClient, json_rpc::Message},
+        },
+        task_manager::TaskManager,
     };
 
     // JSON fixtures exercise the same typed events as production, without parsing internal messages
@@ -1492,9 +1494,8 @@ mod tests {
             CancellationToken::new(),
         );
         downstream.clone().start(
-            StopHandle::default(),
+            MiningRun::new(&TaskManager::default()),
             FallbackCoordinator::new(),
-            Arc::new(TaskManager::new()),
             || async {},
         );
 

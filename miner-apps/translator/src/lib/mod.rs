@@ -119,9 +119,9 @@ impl TranslatorSv2 {
 
         // What outlasts the mining runs: the monitoring server, and what is remembered of the
         // upstreams that failed.
-        let task_manager = Arc::new(TaskManager::new());
+        let task_manager = TaskManager::new(self.cancellation_token.clone());
         let upstreams = self.upstreams();
-        let mut mining_run = MiningRun::new(&self.cancellation_token);
+        let mut mining_run = MiningRun::new(&task_manager);
 
         let listen_addr = match self.initialize(&task_manager, &mining_run).await {
             Ok(listen_addr) => listen_addr,
@@ -173,14 +173,15 @@ impl TranslatorSv2 {
                 }
             }
             // A run is followed no sooner than a backoff after it began.
-            mining_run = mining_run.next(self.initial_upstream_backoff).await;
+            mining_run = mining_run
+                .next(&task_manager, self.initial_upstream_backoff)
+                .await;
         }
 
         warn!(
             "Graceful shutdown: waiting {GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS} seconds for tasks to finish"
         );
-        let timeout = Duration::from_secs(GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS);
-        if task_manager.join_or_abort(timeout).await {
+        if task_manager.finish().await {
             info!("All tasks joined cleanly");
         } else {
             warn!("Forced shutdown complete");
@@ -204,7 +205,7 @@ impl TranslatorSv2 {
     // configured for it.
     async fn initialize(
         &self,
-        #[cfg_attr(not(feature = "monitoring"), allow(unused))] task_manager: &Arc<TaskManager>,
+        #[cfg_attr(not(feature = "monitoring"), allow(unused))] task_manager: &TaskManager,
         #[cfg_attr(not(feature = "monitoring"), allow(unused))] mining_run: &MiningRun,
     ) -> Result<SocketAddr, TproxyErrorKind> {
         let downstream_ip = self
@@ -229,7 +230,7 @@ impl TranslatorSv2 {
             })?
             .with_sv1_monitoring(Arc::new(self.monitoring_sv1_server.clone()))
             .map_err(|e| TproxyErrorKind::General(format!("failed to add SV1 monitoring: {e}")))?
-            .with_app_state(mining_run.state())
+            .with_app_state(mining_run.state().clone())
             .bind()
             .await
             .map_err(|e| {
@@ -237,7 +238,7 @@ impl TranslatorSv2 {
                     "failed to bind monitoring server to {monitoring_addr}: {e}"
                 ))
             })?
-            .spawn(task_manager, self.cancellation_token.clone());
+            .spawn(task_manager);
         }
         Ok(SocketAddr::new(downstream_ip, self.config.downstream_port))
     }

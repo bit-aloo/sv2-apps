@@ -11,10 +11,11 @@ use async_channel::{Receiver, RecvError, Sender, unbounded};
 #[cfg(feature = "monitoring")]
 use stratum_apps::monitoring::client::Sv2ClientKind;
 use stratum_apps::{
-    app_state::{ReasonCode, StopHandle},
+    app_state::ReasonCode,
     bitcoin_core_sv2::CancellationToken,
     channel_utils::ReceiverCleanup,
     fallback_coordinator::FallbackCoordinator,
+    mining_run::MiningRun,
     network_helpers::noise_stream::NoiseTcpStream,
     stratum_core::{
         channels_sv2::server::{
@@ -27,7 +28,6 @@ use stratum_apps::{
         parsers_sv2::{Tlv, parse_message_frame_with_tlvs},
     },
     sync::{SharedLock, SharedMap},
-    task_manager::TaskManager,
     utils::types::{DownstreamId, InboundFrame, OutboundFrame},
 };
 use tracing::{debug, error, warn};
@@ -97,10 +97,10 @@ impl Downstream {
         &self,
         context: &str,
         e: &JDCError<error::Downstream>,
-        stop_handle: &StopHandle,
+        mining_run: &MiningRun,
         fallback_token: &CancellationToken,
     ) -> LoopControl {
-        if stop_handle.is_cancelled() {
+        if mining_run.is_cancelled() {
             debug!(
                 downstream_id = self.downstream_id,
                 error_kind = ?e.kind,
@@ -142,7 +142,7 @@ impl Downstream {
                     error_kind = ?e.kind,
                     "{context} requested to stop mining"
                 );
-                stop_handle.fail(ReasonCode::InternalError, &e.kind);
+                mining_run.fail(ReasonCode::InternalError, &e.kind);
                 LoopControl::Break
             }
             other => {
@@ -166,9 +166,8 @@ impl Downstream {
         channel_manager_sender: Sender<(DownstreamId, MiningOwned, Option<Vec<Tlv>>)>,
         channel_manager_receiver: Receiver<(MiningOwned, Option<Vec<Tlv>>)>,
         noise_stream: NoiseTcpStream,
-        cancellation_token: CancellationToken,
+        mining_run: &MiningRun,
         fallback_coordinator: FallbackCoordinator,
-        task_manager: Arc<TaskManager>,
         supported_extensions: Vec<u16>,
         required_extensions: Vec<u16>,
     ) -> Self {
@@ -178,9 +177,9 @@ impl Downstream {
 
         // Create a per-connection child token so we can cancel this
         // connection's I/O tasks independently of the global shutdown.
-        let downstream_cancellation_token = cancellation_token.child_token();
+        let downstream_cancellation_token = mining_run.child_token();
         spawn_io_tasks(
-            task_manager,
+            mining_run,
             noise_stream_reader,
             noise_stream_writer,
             outbound_rx,
@@ -251,9 +250,8 @@ impl Downstream {
     /// - Forwards channel manager messages back to the downstream peer.
     pub async fn start(
         mut self,
-        stop_handle: StopHandle,
+        mining_run: MiningRun,
         fallback_coordinator: FallbackCoordinator,
-        task_manager: Arc<TaskManager>,
         on_disconnect: impl FnOnce(DownstreamId) + Send + 'static,
     ) {
         let fallback_token = fallback_coordinator.token();
@@ -268,7 +266,7 @@ impl Downstream {
             _ = self.handle_error_action(
                 "Downstream::setup_connection_with_downstream",
                 &e,
-                &stop_handle,
+                &mining_run,
                 &fallback_token,
             );
             on_disconnect(self.downstream_id);
@@ -276,7 +274,7 @@ impl Downstream {
             return;
         }
 
-        task_manager.spawn(fallback_coordinator.track(async move {
+        mining_run.clone().spawn(fallback_coordinator.track(async move {
             loop {
                 let self_clone_1 = self.clone();
                 let downstream_id = self_clone_1.downstream_id;
@@ -288,7 +286,7 @@ impl Downstream {
                 // has to be bounded.
                 tokio::select! {
                     biased;
-                    _ = stop_handle.cancelled() => {
+                    _ = mining_run.cancelled() => {
                         debug!("Downstream {downstream_id}: received stop signal");
                         break;
                     }
@@ -312,7 +310,7 @@ impl Downstream {
                             if let LoopControl::Break = self.handle_error_action(
                                 "Downstream::handle_message_from_downstream",
                                 &e,
-                                &stop_handle,
+                                &mining_run,
                                 &fallback_token,
                             ) {
                                 break;
@@ -325,7 +323,7 @@ impl Downstream {
                             if let LoopControl::Break = self.handle_error_action(
                                 "Downstream::handle_message_from_channel_manager",
                                 &e,
-                                &stop_handle,
+                                &mining_run,
                                 &fallback_token,
                             ) {
                                 break;
@@ -335,7 +333,7 @@ impl Downstream {
 
                 }
             }
-            if !stop_handle.is_cancelled() && !fallback_token.is_cancelled() {
+            if !mining_run.is_cancelled() && !fallback_token.is_cancelled() {
                 // Only remove downstream when system is not going through shutdown
                 // or fallback. As in those cases we initialize new set of subsystems
                 // and free old allocated memory.
@@ -450,7 +448,7 @@ impl Downstream {
 mod tests {
     use super::*;
     use crate::utils::{create_close_channel_msg, get_setup_connection_message};
-    use stratum_apps::stratum_core::parsers_sv2::CommonMessagesOwned;
+    use stratum_apps::{stratum_core::parsers_sv2::CommonMessagesOwned, task_manager::TaskManager};
 
     // A peer sends framed bytes, so a test standing in for one has to frame and serialize the
     // message it injects.
@@ -504,9 +502,8 @@ mod tests {
             .unwrap();
         downstream
             .start(
-                StopHandle::default(),
+                MiningRun::new(&TaskManager::default()),
                 FallbackCoordinator::new(),
-                Arc::new(TaskManager::new()),
                 |_| {},
             )
             .await;

@@ -72,6 +72,7 @@ pub mod utils;
 pub mod monitoring;
 
 // Task orchestrator used in SRI apps.
+#[cfg(feature = "tokio-util")]
 pub mod task_manager;
 /// Template provider type
 ///
