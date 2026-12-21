@@ -15,7 +15,10 @@ use std::{
 
 pub use jd_server_sv2::config::{JDSConfig, JDSPartialConfig};
 use stratum_apps::{
-    config_helpers::{CoinbaseRewardScript, opt_path_from_toml, opt_reward_script_from_toml},
+    config_helpers::{
+        CoinbaseRewardScript, default_share_batch_size, default_shares_per_minute,
+        opt_path_from_toml, opt_reward_script_from_toml,
+    },
     network_helpers::ResponderCredentials,
     stratum_core::bitcoin::{Amount, TxOut},
     tp_type::TemplateProviderType,
@@ -70,22 +73,6 @@ pub struct PoolConfig {
     /// `SetCustomMiningJob` retires the active job, so the rate is the client's, not this pool's.
     #[serde(default)]
     max_past_jobs: Option<usize>,
-}
-
-/// Default value used by [`PoolConfig::shares_per_minute`] when the config file does not specify
-/// one.
-pub const DEFAULT_SHARES_PER_MINUTE: SharesPerMinute = 6.0;
-
-fn default_shares_per_minute() -> SharesPerMinute {
-    DEFAULT_SHARES_PER_MINUTE
-}
-
-/// Default value used by [`PoolConfig::share_batch_size`] when the config file does not specify
-/// one.
-pub const DEFAULT_SHARE_BATCH_SIZE: SharesBatchSize = 10;
-
-fn default_share_batch_size() -> SharesBatchSize {
-    DEFAULT_SHARE_BATCH_SIZE
 }
 
 impl PoolConfig {

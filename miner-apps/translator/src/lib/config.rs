@@ -16,10 +16,13 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use std::net::SocketAddr;
 use stratum_apps::{
-    config_helpers::{opt_path_from_toml, user_identity_from_toml},
+    config_helpers::{
+        DEFAULT_SHARES_PER_MINUTE, default_protocol_version, opt_path_from_toml,
+        user_identity_from_toml,
+    },
     key_utils::Secp256k1PublicKey,
     payout::{MissingMinerPayoutMode, PayoutMode, PayoutModeError},
-    utils::types::{Hashrate, SUPPORTED_PROTOCOL_VERSION, SharesPerMinute},
+    utils::types::{Hashrate, SharesPerMinute},
 };
 
 /// Configuration for the Translator.
@@ -217,10 +220,6 @@ impl TranslatorConfig {
     }
 }
 
-fn default_protocol_version() -> u16 {
-    SUPPORTED_PROTOCOL_VERSION
-}
-
 /// Default value used by [`TranslatorConfig::downstream_extranonce2_size`] when the config file
 /// does not specify one.
 pub const DEFAULT_DOWNSTREAM_EXTRANONCE2_SIZE: u16 = 4;
@@ -258,7 +257,7 @@ impl Default for DownstreamDifficultyConfig {
     fn default() -> Self {
         Self {
             min_individual_miner_hashrate: 10_000_000_000_000.0,
-            shares_per_minute: 6.0,
+            shares_per_minute: DEFAULT_SHARES_PER_MINUTE,
             enable_vardiff: true,
             job_keepalive_interval_secs: 60,
         }

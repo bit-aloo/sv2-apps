@@ -6,14 +6,15 @@ use std::{
 };
 use stratum_apps::{
     config_helpers::{
-        CoinbaseRewardScript, opt_path_from_toml, opt_reward_script_from_toml,
+        CoinbaseRewardScript, default_protocol_version, default_share_batch_size,
+        default_shares_per_minute, opt_path_from_toml, opt_reward_script_from_toml,
         user_identity_from_toml,
     },
     key_utils::Secp256k1PublicKey,
     network_helpers::ResponderCredentials,
     stratum_core::bitcoin::{Amount, TxOut},
     tp_type::TemplateProviderType,
-    utils::types::{SUPPORTED_PROTOCOL_VERSION, SharesBatchSize, SharesPerMinute},
+    utils::types::{SharesBatchSize, SharesPerMinute},
 };
 
 #[derive(Debug, Deserialize, Clone)]
@@ -109,26 +110,6 @@ pub const DEFAULT_RESERVED_DOWNSTREAM_ROLLABLE_EXTRANONCE_SIZE: u8 = 8;
 
 fn default_reserved_downstream_rollable_extranonce_size() -> u8 {
     DEFAULT_RESERVED_DOWNSTREAM_ROLLABLE_EXTRANONCE_SIZE
-}
-
-fn default_protocol_version() -> u16 {
-    SUPPORTED_PROTOCOL_VERSION
-}
-
-/// Default value used by [`JobDeclaratorClientConfig::shares_per_minute`] when the config file
-/// does not specify one.
-pub const DEFAULT_SHARES_PER_MINUTE: SharesPerMinute = 6.0;
-
-fn default_shares_per_minute() -> SharesPerMinute {
-    DEFAULT_SHARES_PER_MINUTE
-}
-
-/// Default value used by [`JobDeclaratorClientConfig::share_batch_size`] when the config file
-/// does not specify one.
-pub const DEFAULT_SHARE_BATCH_SIZE: SharesBatchSize = 10;
-
-fn default_share_batch_size() -> SharesBatchSize {
-    DEFAULT_SHARE_BATCH_SIZE
 }
 
 impl JobDeclaratorClientConfig {
